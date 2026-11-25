@@ -55,14 +55,19 @@
 #include "all.h"
 /* all.h defines "unsigned" as "unsigned short" for the TF firmware's
  * 16-bit internal data types (timers, counters, struct members in l2*.c
- * and tf*.c). Undefine it here so that host-side code in this file uses
- * the standard C meaning of "unsigned" (unsigned int). */
-#undef unsigned
+ * and tf*.c). The firmware's headers must see it too, so this file accesses
+ * those globals and structs at the width the other files define them with:
+ * undefined before tfext.h, main.c stored ticks, oldtic, newtic and loops as
+ * 32 bits into 16-bit variables, and the upper half overwrote Tpar and Ppar
+ * (TXDELAY and P, saved as garbage in tfkiss.par), hmstat and ch0id.
+ * Undefined after them, so the host-side code below uses the standard C
+ * meaning of "unsigned" (unsigned int). */
 #include "tf.h"
 #include "l2.h"
 #include "tfext.h"
 #include "kiss.h"
 #include "version.h"
+#undef unsigned
 
 #ifdef USE_AXIP
 #include <sys/socket.h>
@@ -188,11 +193,9 @@ socklen_t fromlen; /* must match recvfrom() signature; int is wrong on 64-bit */
 
 static int exit_all(void);
 
-/* dummy data: defined as unsigned int to match tfext.h post-undef declaration;
- * firmware files see these as extern unsigned short via all.h macro,
- * which aliases correctly to the low 16 bits on little-endian. */
-unsigned int p1end;
-unsigned int p2strt;
+/* dummy data: unsigned short, as tfext.h declares them (all.h's macro) */
+unsigned short p1end;
+unsigned short p2strt;
 
 /* warning/error logging */
 void put_error(char *str)
