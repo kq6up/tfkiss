@@ -52,6 +52,8 @@
 #endif
 
 #define TFKISS_MAIN
+#include <poll.h>
+#include <time.h>
 #include "all.h"
 /* all.h defines "unsigned" as "unsigned short" for the TF firmware's
  * 16-bit internal data types (timers, counters, struct members in l2*.c
@@ -137,7 +139,8 @@ int speed;
 int speedflag;
 int use_socket;
 static int terminated;
-static int kisslink;
+static int kisslink = -1; /* -1: link lost, main loop reopens it */
+static time_t kisslink_try; /* time of the last attempt to reopen it */
 static int lock;
 static int sockfd;
 static int consockfd;
@@ -381,38 +384,25 @@ void exit_console(void)
   tcsetattr(0,TCSADRAIN,&okbd_termios);
 }
 
-static int init_kisslink(char *serstr,int speed,
-                         int speedflag,int unlock)
+/* open and set up the KISS device; return NULL or an error text.
+ * Doesn't print: when the link is reopened, stdout is closed. */
+static char *open_kisslink(char *serstr,int speed,int speedflag)
 {
 #ifdef USE_HIBAUD
   struct serial_struct ser_io;
 #endif
   
-  if (unlock) unlink(tfkiss_lockfile);
-  if ((lock = open(tfkiss_lockfile,O_CREAT|O_EXCL,0600)) == -1) {
-    printf("Error: kisslink port locked by other user"
-           " or unable to create lockfile\n");
-    return(1);
+  /* O_NOCTTY: the daemon has no controlling terminal and must not get one */
+  if ((kisslink = open(serstr,O_RDWR|O_NONBLOCK|O_NOCTTY)) == -1) {
+    return("can't open kisslink port");
   }
-  if ((kisslink = open(serstr,O_RDWR|O_NONBLOCK)) == -1) {
-      printf("Error: can't open kisslink port %s \n", serstr );
-      close(lock);
-      unlink(tfkiss_lockfile);
-      return(1);
-  }
-#ifdef DEBUG
-  else 
-      printf ( "successfully opened kisslink port %s \n", serstr );
-#endif 
   tcgetattr(kisslink,&org_termios);
 #ifdef USE_HIBAUD
   if (speed == B38400) {
     if (ioctl(kisslink,TIOCGSERIAL, &ser_io) < 0) {
-      printf("Error: can't get kisslink info\n");
       close(kisslink);
-      close(lock);
-      unlink(tfkiss_lockfile);
-      return(1);
+      kisslink = -1;
+      return("can't get kisslink info");
     }
   }
 #endif
@@ -440,12 +430,10 @@ static int init_kisslink(char *serstr,int speed,
     ser_io.flags &= ~ASYNC_SPD_MASK;
     ser_io.flags |= speedflag;
     if (ioctl(kisslink,TIOCSSERIAL, &ser_io) < 0) {
-      printf("Error: can't set kisslink info\n");
       tcsetattr(kisslink,TCSADRAIN,&org_termios);
       close(kisslink);
-      close(lock);
-      unlink(tfkiss_lockfile);
-      return(1);
+      kisslink = -1;
+      return("can't set kisslink info");
     }
   }
 #endif
@@ -457,12 +445,75 @@ static int init_kisslink(char *serstr,int speed,
 
   dotokiss() ; 
 
+  return(NULL);
+}
+
+static int init_kisslink(char *serstr,int speed,
+                         int speedflag,int unlock)
+{
+  char *err;
+
+  if (unlock) unlink(tfkiss_lockfile);
+  if ((lock = open(tfkiss_lockfile,O_CREAT|O_EXCL,0600)) == -1) {
+    printf("Error: kisslink port locked by other user"
+           " or unable to create lockfile\n");
+    return(1);
+  }
+  if ((err = open_kisslink(serstr,speed,speedflag)) != NULL) {
+    printf("Error: %s: %s\n",err,serstr);
+    close(lock);
+    unlink(tfkiss_lockfile);
+    return(1);
+  }
   return(0);
+}
+
+/* the device is gone (USB unplugged, other end of the PTY closed): close it,
+ * or select() reports it readable forever. The lockfile stays ours. */
+static void lost_kisslink(void)
+{
+  put_error("kisslink lost, trying to reopen it");
+  close(kisslink);
+  kisslink = -1;
+  kisslink_try = time(NULL);
+}
+
+/* try to reopen a lost link, at most once a second */
+static void reopen_kisslink(void)
+{
+  time_t now;
+
+  now = time(NULL);
+  if (now == kisslink_try) return;
+  kisslink_try = now;
+  if (open_kisslink(device,speed,speedflag) != NULL) return;
+  put_error("kisslink reopened");
+  /* the TNC may have been without power: set its parameters again */
+  send_kisscmd(CMD_TXDELAY,Tpar);
+  send_kisscmd(CMD_SLOTTIME,Wpar);
+  send_kisscmd(CMD_PERSIST,Ppar);
+  send_kisscmd(CMD_TXTAIL,xTApar);
+  send_kisscmd(CMD_FULLDUP,(damaok && fulldup_on_dama) ? 1 : Dpar);
+}
+
+/* read() returned len <= 0: is the link gone? With VMIN 0, a read of 0 can
+ * also mean "no data", so ask poll() then. */
+static int kisslink_gone(int len)
+{
+  struct pollfd pfd;
+
+  if (len < 0)
+    return((errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR));
+  pfd.fd = kisslink;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  return((poll(&pfd,1,0) > 0) &&
+         (pfd.revents & (POLLHUP|POLLERR|POLLNVAL)));
 }
 
 static int exit_kisslink(void)
 {
-  tcsetattr(kisslink,TCSADRAIN,&org_termios);
+  if (kisslink != -1) tcsetattr(kisslink,TCSADRAIN,&org_termios);
   close(lock);
   unlink(tfkiss_lockfile);
   return(0);
@@ -664,7 +715,7 @@ void send_kisscmd(int cmd,int value)
   int len;
   unsigned char val2;
 
-  if (!kiss_active) return;
+  if (!kiss_active || (kisslink == -1)) return;
   if (kisstype == KISS_RMNC) return;
   if ((cmd < CMD_TXDELAY) || (cmd > CMD_FULLDUP)) return;
   tx_bufptr = tx_buffer;
@@ -730,7 +781,7 @@ static void kissframe_to_tnc(void)
       if (from_kiss((unsigned char *)(tmp_buffer + 1), tmp_buflen - 1)) continue;
     }
 #endif
-    if (!kiss_active) continue;
+    if (!kiss_active || (kisslink == -1)) continue; /* L2 repeats it */
     switch (kisstype) {
     case KISS_NORMAL:
       *tmp_buffer = 0x00;
@@ -1104,7 +1155,7 @@ static void switchback(int sig)
   char buf[9] ; 
 
   sprintf ( buf, "%c%c%c%c\n" , (char)255 , (char)255 , (char)0 , (char)0 ) ; 
-  if ( tnc_to_kiss ) 
+  if ( tnc_to_kiss && (kisslink != -1) ) 
       {
 #ifdef DEBUG
 	printf ( "trying to switch tnc back to hostmode \n" ) ; 
@@ -1372,7 +1423,8 @@ int main(int argc,char *argv[])
       }
 #endif
     }
-    if (kiss_active) {
+    if (kiss_active && (kisslink == -1)) reopen_kisslink();
+    if (kiss_active && (kisslink != -1)) {
       FD_SET(kisslink,&rmask);
       if (kisslink > max_fd -1)
         max_fd = kisslink + 1;
@@ -1442,10 +1494,13 @@ int main(int argc,char *argv[])
       } /* if ip_mode */
 #endif
     }
-    if (kiss_active) {
+    if (kiss_active && (kisslink != -1)) {
       if (FD_ISSET(kisslink,&rmask)) {
-        if ((len = read(kisslink,buffer,1024))) {
+        if ((len = read(kisslink,buffer,1024)) > 0) {
           framedata_to_queue(buffer,len);
+        }
+        else if (kisslink_gone(len)) {
+          lost_kisslink();
         }
       }
     }
