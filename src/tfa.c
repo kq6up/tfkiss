@@ -621,6 +621,7 @@ unsigned    sel;
         break;
 
         case L2MBUSYT :
+          if (nmbfre <= CBREMSE) break;   /* keiner liest: wegwerfen    */
           putstr("CONNECT REQUEST fm ",mbp = (MBHEAD *)allocb());
           putid(txfhdr,mbp);
           putv(NO,txfhdr + L2ILEN,mbp);

@@ -427,16 +427,14 @@ static int analyse_value(char str1[], char str2[])
     case 38400:
       speed = B38400;
       return(0);
-#ifdef USE_HIBAUD
+    /* USB serial adapters ignore the ASYNC_SPD_* trick of --enable-hibaud:
+       real termios speeds instead */
     case 57600:
-      speed = B38400;
-      speedflag = ASYNC_SPD_HI;
+      speed = B57600;
       return(0);
     case 115200:
-      speed = B38400;
-      speedflag = ASYNC_SPD_VHI;
+      speed = B115200;
       return(0);
-#endif
     default:
       return(1);
     }
